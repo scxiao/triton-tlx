@@ -1,10 +1,9 @@
 """FP32 MoE router logits ``x.float() @ weight.T`` for a BF16 ``x`` and an FP32 ``weight``, on gfx1250.
 
 The method is gfx950's (see that module): each FP32 weight element is the exact sum of three BF16 values, so every
-product on the BF16 matrix units is exact and accumulates in FP32, and the weight stays FP32 in memory. The GEMV kernel
-(small token counts) is reused unchanged; the tile kernel replaces pointer loads with TDM descriptor loads through LDS
-and writes the output via TDM descriptor store. A two-buffer software pipeline issues TDM loads for the next K tile
-while consuming the current one, with L2 prefetch hints two tiles ahead.
+product on the BF16 matrix units is exact and accumulates in FP32, and the weight stays FP32 in memory. Both the GEMV
+kernel (small token counts) and the MFMA tile kernel are reused from gfx950; this module provides gfx1250-tuned config
+tables and dispatch.
 
 Two kernels cover the token range:
 
@@ -20,8 +19,6 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
-from triton.language.extra import tlx
 
 from . import gfx950 as _kernels
 
@@ -46,8 +43,6 @@ _MFMA_CONFIGS = (
     (None, 256, 128, 64, 2, 4, 2),
 )
 
-NUM_BUFFERS: int = 2
-
 
 def gemv_config(T: int, E: int, K: int):
     for max_tokens, block_n, block_k, num_warps in _GEMV_CONFIGS:
@@ -66,109 +61,6 @@ def mfma_config(T: int, E: int, K: int):
     raise AssertionError("unreachable")
 
 
-@triton.jit
-def _tdm_tile_kernel(
-    X,
-    W,
-    P,
-    M,
-    stride_x,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    K_PER_SPLIT: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    ROW64: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    pid_m = tl.program_id(2)
-    off_m = pid_m * BLOCK_M
-    off_n = pid_n * BLOCK_N
-    k_base = pid_k * K_PER_SPLIT
-
-    x_desc = tl.make_tensor_descriptor(
-        X,
-        shape=[M, K],
-        strides=[stride_x, tl.constexpr(1)],
-        block_shape=[BLOCK_M, BLOCK_K],
-    )
-    w_desc = tl.make_tensor_descriptor(
-        W,
-        shape=[N, K],
-        strides=[K, tl.constexpr(1)],
-        block_shape=[BLOCK_N, BLOCK_K],
-    )
-
-    NUM_BUFFERS_: tl.constexpr = 2
-    x_buf = tlx.local_alloc((BLOCK_M, BLOCK_K), tl.bfloat16, NUM_BUFFERS_)
-    w_buf = tlx.local_alloc((BLOCK_N, BLOCK_K), tl.float32, NUM_BUFFERS_)
-
-    m_mask = (off_m + tl.arange(0, BLOCK_M)) < M
-
-    K_ITERS = K_PER_SPLIT // BLOCK_K
-
-    # Prologue: kick off the first tile and prefetch the second.
-    # clamp_bounds=True so out-of-bounds M-tail rows read the last valid row
-    # instead of faulting; they are zeroed in registers after local_load.
-    tlx.async_amd_descriptor_load(x_desc, tlx.local_view(x_buf, 0), [off_m, k_base], clamp_bounds=True)
-    tlx.async_amd_descriptor_load(w_desc, tlx.local_view(w_buf, 0), [off_n, k_base], clamp_bounds=False)
-    prefetch_pred = K_ITERS > 1
-    tlx.amd_descriptor_prefetch_tensor(x_desc, [off_m, k_base + BLOCK_K], pred=prefetch_pred)
-    tlx.amd_descriptor_prefetch_tensor(w_desc, [off_n, k_base + BLOCK_K], pred=prefetch_pred)
-
-    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-
-    for kk in tl.range(0, K_ITERS - 1):
-        next_kk = kk + 1
-        next_slot = next_kk % NUM_BUFFERS_
-        k_off = k_base + next_kk * BLOCK_K
-        tlx.async_amd_descriptor_load(x_desc, tlx.local_view(x_buf, next_slot), [off_m, k_off], clamp_bounds=True)
-        tlx.async_amd_descriptor_load(w_desc, tlx.local_view(w_buf, next_slot), [off_n, k_off], clamp_bounds=False)
-
-        prefetch_kk = next_kk + 1
-        pf_pred = prefetch_kk < K_ITERS
-        tlx.amd_descriptor_prefetch_tensor(x_desc, [off_m, k_base + prefetch_kk * BLOCK_K], pred=pf_pred)
-        tlx.amd_descriptor_prefetch_tensor(w_desc, [off_n, k_base + prefetch_kk * BLOCK_K], pred=pf_pred)
-
-        tlx.async_amd_descriptor_wait(2)
-
-        cur_slot = kk % NUM_BUFFERS_
-        a = tlx.local_load(tlx.local_view(x_buf, cur_slot))
-        a = tl.where(m_mask[:, None], a, 0.0)
-        w = tlx.local_load(tlx.local_view(w_buf, cur_slot))
-
-        hi = w.to(tl.bfloat16)
-        rest = w - hi.to(tl.float32)
-        mid = rest.to(tl.bfloat16)
-        lo = (rest - mid.to(tl.float32)).to(tl.bfloat16)
-        acc = tl.dot(a, tl.trans(hi), acc)
-        acc = tl.dot(a, tl.trans(mid), acc)
-        acc = tl.dot(a, tl.trans(lo), acc)
-
-    # Epilogue: drain and consume last tile.
-    tlx.async_amd_descriptor_wait(0)
-    last_slot = (K_ITERS - 1) % NUM_BUFFERS_
-    a = tlx.local_load(tlx.local_view(x_buf, last_slot))
-    a = tl.where(m_mask[:, None], a, 0.0)
-    w = tlx.local_load(tlx.local_view(w_buf, last_slot))
-
-    hi = w.to(tl.bfloat16)
-    rest = w - hi.to(tl.float32)
-    mid = rest.to(tl.bfloat16)
-    lo = (rest - mid.to(tl.float32)).to(tl.bfloat16)
-    acc = tl.dot(a, tl.trans(hi), acc)
-    acc = tl.dot(a, tl.trans(mid), acc)
-    acc = tl.dot(a, tl.trans(lo), acc)
-
-    # Masked pointer store: avoids writing past T into adjacent split partitions.
-    offs_m = off_m + tl.arange(0, BLOCK_M)
-    offs_n = off_n + tl.arange(0, BLOCK_N)
-    out_rows = (pid_k * M + offs_m).to(tl.int64) if ROW64 else pid_k * M + offs_m
-    tl.store(P + out_rows[:, None] * N + offs_n[None, :], acc, mask=m_mask[:, None])
-
-
 def router_gemm(x, weight, out):
     T, K = x.shape
     E = weight.shape[0]
@@ -185,7 +77,7 @@ def router_gemm(x, weight, out):
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
     if splits == 1:
-        _tdm_tile_kernel[grid](
+        _kernels._mfma_kernel[grid](
             x,
             weight,
             out,
@@ -204,7 +96,7 @@ def router_gemm(x, weight, out):
         return out
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
-    _tdm_tile_kernel[grid](
+    _kernels._mfma_kernel[grid](
         x,
         weight,
         partials,
